@@ -250,7 +250,10 @@ jobs:
               --query 'taskDefinition.{image: containerDefinitions[0].image, arch: runtimePlatform.cpuArchitecture}' > running.json || return 1
             jq -e '.image | strings' running.json > /dev/null
           }
-          # <out.json>: every high or critical problem with a fix, in the running image.
+          # <out.json>: every high or critical problem with a fix, in the running image. Also
+          # writes image-findings.json: every high or critical problem, fixed or not, with Trivy's
+          # status and one-line title, so the morning email can say what each is and whether a
+          # fix exists yet.
           scan_running() {
             running_image || { echo "::warning::Couldn't read the running image."; return 1; }
             local image arch registry
@@ -260,7 +263,7 @@ jobs:
             aws ecr get-login-password | docker login --username AWS --password-stdin "$registry" > /dev/null || return 1
             ./trivy image --quiet --no-progress --skip-version-check --timeout 10m --cache-dir .trivy \
               --image-src remote --platform "linux/$arch" --scanners vuln --pkg-types os,library \
-              --severity HIGH,CRITICAL --ignore-unfixed --format json --output trivy.json "$image" || return 1
+              --severity HIGH,CRITICAL --format json --output trivy.json "$image" || return 1
             # The scan must have read the image's operating system, or "nothing found" means nothing.
             jq -e '.Metadata.OS.Family | strings' trivy.json > /dev/null || return 1
             jq --arg image "$image" '[.Results[]? | .Class as $class | .Vulnerabilities[]?
@@ -269,6 +272,14 @@ jobs:
                    installed: .InstalledVersion, fixed: .FixedVersion,
                    kind: (if $class == "os-pkgs" then "debian" else "library" end), image: $image}]
               | unique_by([.package, .installed, .fixed, .id])' trivy.json > "$1"
+            jq '[.Results[]? | .Class as $class | .Vulnerabilities[]?
+                | {id: .VulnerabilityID, severity: .Severity, package: .PkgName,
+                   installed: .InstalledVersion,
+                   fixed: (if (.FixedVersion // "") == "" then null else .FixedVersion end),
+                   status: (.Status // "unknown"),
+                   title: ((.Title // .Description // "") | gsub("\\s+"; " ") | .[0:160]),
+                   kind: (if $class == "os-pkgs" then "debian" else "library" end)}]
+              | unique_by([.package, .id])' trivy.json > image-findings.json
           }
           # "gzip 1.13-1 → 1.13-1+deb13u1, …" for a report line, at most eight.
           summary() {
@@ -384,6 +395,7 @@ jobs:
         run: |
           [ -s checks.jsonl ] || { echo "::error::No checks ran."; exit 1; }
           [ -s image-fixes.json ] || echo '[]' > image-fixes.json
+          [ -s image-findings.json ] || echo '[]' > image-findings.json
           [ -s shipped.json ] || echo '[]' > shipped.json
           # A scan that started but never recorded (cancelled, timed out) is a failure.
           grep -q '"name":"image-fixes"' checks.jsonl ||
@@ -397,9 +409,10 @@ jobs:
             --slurpfile advisories advisories.json \
             --slurpfile fixes image-fixes.json \
             --slurpfile shipped shipped.json \
+            --slurpfile findings image-findings.json \
             '{app: $app, generated_at: $at, commit: $commit, run: $run,
               checks: $checks[0], advisories: $advisories[0], held: [], shipped: $shipped[0],
-              image_fixes: $fixes[0]}' > report.json
+              image_fixes: $fixes[0], image_findings: $findings[0]}' > report.json
           jq . report.json
 
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
