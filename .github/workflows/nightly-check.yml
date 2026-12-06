@@ -210,7 +210,7 @@ jobs:
           fi
 
       # --- The running image -------------------------------------------------------------------
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
         id: aws-scan
         if: always()
         continue-on-error: true
@@ -349,7 +349,7 @@ jobs:
           echo "result=$(gh run view "$id" -R "$GITHUB_REPOSITORY" --json conclusion --jq '.conclusion // "unknown"')" >> "$GITHUB_OUTPUT"
 
       # Fresh credentials: the first ones may have expired while the rebuild ran.
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
         id: aws-rescan
         if: always() && steps.scan.outputs.rebuild == 'true'
         continue-on-error: true
@@ -415,7 +415,7 @@ jobs:
               image_fixes: $fixes[0], image_findings: $findings[0]}' > report.json
           jq . report.json
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
         if: always()
         with:
           role-to-assume: ${{ inputs.report-role }}
