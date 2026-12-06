@@ -81,6 +81,15 @@ on:
         description: A page that must answer 200 after the deploy
         type: string
         default: /sign-in
+      deploy-check-ipset:
+        description: >-
+          Name of a REGIONAL WAF IP set that the web ACL's country rule exempts. When set, the
+          check adds this runner's address to it just before loading the smoke page and removes
+          it afterwards (even on failure), so a runner outside the allowed countries can still
+          check the page. The deploy role needs wafv2:ListIPSets, and GetIPSet/UpdateIPSet on
+          that one set. Empty: no change to the firewall.
+        type: string
+        default: ""
       watch-minutes:
         type: number
         default: 10
@@ -273,6 +282,32 @@ jobs:
           done
           echo "::error::Rollout still not finished after 30 minutes."; exit 1
 
+      # ipset_edit add|remove CIDR: change the deploy-check IP set, retrying when another
+      # deploy changed it at the same moment (WAF's optimistic lock).
+      - name: Deploy-check IP set helper
+        if: steps.what.outputs.skip != 'true'
+        run: |
+          cat > "$RUNNER_TEMP/deploy-check-ipset.sh" <<'SH'
+          ipset_edit() {
+            local op=$1 cidr=$2 id got token addrs try
+            id=$(aws wafv2 list-ip-sets --scope REGIONAL --query "IPSets[?Name=='$CHECK_IPSET'].Id | [0]" --output text) || return 1
+            [ -n "$id" ] && [ "$id" != None ] || { echo "::error::No WAF IP set named $CHECK_IPSET."; return 1; }
+            for try in 1 2 3 4 5 6 7 8; do
+              got=$(aws wafv2 get-ip-set --scope REGIONAL --name "$CHECK_IPSET" --id "$id" --output json) || return 1
+              token=$(jq -r .LockToken <<< "$got")
+              addrs=$(jq -c --arg a "$cidr" --arg op "$op" \
+                '.IPSet.Addresses - [$a] + (if $op == "add" then [$a] else [] end)' <<< "$got")
+              if aws wafv2 update-ip-set --scope REGIONAL --name "$CHECK_IPSET" --id "$id" \
+                   --lock-token "$token" --addresses "$addrs" > /dev/null 2> "$RUNNER_TEMP/ipset.err"; then
+                echo "WAF IP set $CHECK_IPSET: $op $cidr."; return 0
+              fi
+              grep -q WAFOptimisticLockException "$RUNNER_TEMP/ipset.err" || { cat "$RUNNER_TEMP/ipset.err"; return 1; }
+              sleep $((try * 2))
+            done
+            return 1
+          }
+          SH
+
       # Is the new version really serving, and is it well? /version must report the commit,
       # /readyz must pass, the smoke page must answer, then the logs must stay free of error
       # lines for the watch window.
@@ -282,8 +317,10 @@ jobs:
           SHA: ${{ steps.what.outputs.sha }}
           SMOKE: ${{ inputs.smoke-path }}
           WATCH_MINUTES: ${{ inputs.watch-minutes }}
+          CHECK_IPSET: ${{ inputs.deploy-check-ipset }}
         run: |
           fail() { echo "::error::VERIFY FAILED: $*"; exit 1; }
+          . "$RUNNER_TEMP/deploy-check-ipset.sh"
           i=0
           until curl -fsS --max-time 10 "$APP_URL/version" | grep -q "\"$SHA\""; do
             i=$((i + 1)); [ $i -gt 60 ] && fail "/version never reported $SHA (10 minutes)."
@@ -291,7 +328,23 @@ jobs:
           done
           echo "Serving $SHA."
           curl -fsS --max-time 10 "$APP_URL/readyz" | grep -q '"status":"pass"' || fail "/readyz isn't passing: $(curl -s "$APP_URL/readyz")"
-          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL$SMOKE")
+          smoke() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL$SMOKE"; }
+          if [ -n "$CHECK_IPSET" ]; then
+            # The firewall may admit only some countries, and GitHub's runners are not always in
+            # one (a Canadian runner failed Time's check on 2026-12-05). Let this runner's own
+            # address past the country rule for this check only; every other rule still applies.
+            ip=$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')
+            [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "couldn't learn this runner's IPv4 address (got '$ip')."
+            echo "$ip/32" > "$RUNNER_TEMP/deploy-check-ip"
+            ipset_edit add "$ip/32" || fail "couldn't add $ip to WAF IP set $CHECK_IPSET."
+            # A WAF change takes a little while to reach the load balancer; only a 403 is worth
+            # waiting out.
+            for _ in $(seq 1 18); do code=$(smoke); [ "$code" = 403 ] || break; sleep 10; done
+            ipset_edit remove "$ip/32" && rm -f "$RUNNER_TEMP/deploy-check-ip" \
+              || echo "::warning::couldn't remove $ip from $CHECK_IPSET; the cleanup step will retry."
+          else
+            code=$(smoke)
+          fi
           [ "$code" = 200 ] || fail "$SMOKE answered $code."
           echo "Ready."
           start=$(( $(date +%s) * 1000 ))
@@ -302,6 +355,17 @@ jobs:
           $errors"
           curl -fsS --max-time 10 "$APP_URL/readyz" | grep -q '"status":"pass"' || fail "/readyz stopped passing during the watch."
           echo "Quiet for $WATCH_MINUTES minutes. Verified."
+
+      # The check removes its address itself; this catches a failure or cancel in between.
+      - name: Remove the deploy-check address
+        if: always() && inputs.deploy-check-ipset != ''
+        env:
+          CHECK_IPSET: ${{ inputs.deploy-check-ipset }}
+        run: |
+          f="$RUNNER_TEMP/deploy-check-ip"
+          [ -s "$f" ] || exit 0
+          . "$RUNNER_TEMP/deploy-check-ipset.sh"
+          ipset_edit remove "$(cat "$f")" || { echo "::error::$(cat "$f") is still in WAF IP set $CHECK_IPSET; remove it by hand."; exit 1; }
 
       - name: Incident
         if: failure()
