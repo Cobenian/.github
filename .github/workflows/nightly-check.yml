@@ -415,9 +415,13 @@ jobs:
           # Any failed read makes the whole section an error: a partial view is not a finding.
           fail() { jq -nc --arg e "$1" '{read: false, error: $e}' > github.json; exit 0; }
           repo="$GITHUB_REPOSITORY"
-          issues=$(gh api "repos/$repo/issues?state=open&labels=$LABEL&per_page=100" 2>err.txt) ||
+          # gh trims each answer to the fields used: Linux caps one argument at 128 KB, and jq's
+          # --argjson takes the JSON as an argument.
+          issues=$(gh api "repos/$repo/issues?state=open&labels=$LABEL&per_page=100" \
+            --jq '[.[] | {number, title, html_url, created_at, pull_request}]' 2>err.txt) ||
             fail "issues could not be read: $(head -c 200 err.txt)"
-          prs=$(gh api "repos/$repo/pulls?state=open&per_page=100" 2>err.txt) ||
+          prs=$(gh api "repos/$repo/pulls?state=open&per_page=100" \
+            --jq '[.[] | {number, title, html_url, created_at, draft, user: {login: .user.login}}]' 2>err.txt) ||
             fail "pull requests could not be read: $(head -c 200 err.txt)"
           waiting=$(jq -n --argjson i "$issues" --argjson p "$prs" --arg label "$LABEL" '
             [$i[] | select(.pull_request | not)
@@ -432,7 +436,8 @@ jobs:
               grep -q 'HTTP 404' err.txt && continue
               fail "workflow $file could not be read: $(head -c 200 err.txt)"
             fi
-            list=$(gh api "repos/$repo/actions/workflows/$file/runs?status=completed&per_page=40" 2>err.txt) ||
+            list=$(gh api "repos/$repo/actions/workflows/$file/runs?status=completed&per_page=40" \
+              --jq '{workflow_runs: [.workflow_runs[] | {name, conclusion, updated_at, html_url, event}]}' 2>err.txt) ||
               fail "runs of $file could not be read: $(head -c 200 err.txt)"
             # Skipped and cancelled runs say nothing about whether the workflow works.
             runs=$(jq -n --argjson r "$runs" --argjson l "$list" --arg f "$file" '
