@@ -10,10 +10,15 @@
 # passes only if the image running afterwards has none. Problems nobody has fixed yet don't fail
 # it: the morning watcher already counts those from AWS's own scan.
 #
+# It also reads this repository on GitHub, because the morning watcher holds no GitHub token: what
+# is waiting on Bryan (issues labelled needs-bryan, pull requests open over a day), and the latest
+# result of each watched workflow (Refresh, Deploy, the Engineer). If GitHub can't be read, the
+# report says so, and the watcher goes red.
+#
 #   on:
 #     schedule: [{ cron: "7 6 * * *" }]
 #     workflow_dispatch:
-#   permissions: { contents: read, id-token: write, actions: write }
+#   permissions: { contents: read, id-token: write, actions: write, issues: read, pull-requests: read }
 #   jobs:
 #     check:
 #       uses: Cobenian/.github/.github/workflows/nightly-check.yml@v2
@@ -57,6 +62,14 @@ on:
         description: The app's rebuild workflow, started when a fix is waiting
         type: string
         default: refresh.yml
+      watched-workflows:
+        description: Workflow files whose latest result goes in the report; ones the repo lacks are skipped
+        type: string
+        default: refresh.yml deploy.yml engineer.yml
+      waiting-label:
+        description: Issues with this label are waiting on Bryan
+        type: string
+        default: needs-bryan
     secrets:
       HEX_ORG_KEY:
         required: false
@@ -67,6 +80,9 @@ permissions:
   contents: read
   id-token: write
   actions: write
+  # Read what is waiting on Bryan, for the report.
+  issues: read
+  pull-requests: read
 
 jobs:
   check:
@@ -388,6 +404,47 @@ jobs:
             record fail "$(jq length after.json) problems with a fix are still in the running image after a rebuild: $(summary after.json). $rebuild"
           fi
 
+      - name: Read what is waiting on GitHub
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WATCHED: ${{ inputs.watched-workflows }}
+          LABEL: ${{ inputs.waiting-label }}
+        run: |
+          set -uo pipefail
+          # Any failed read makes the whole section an error: a partial view is not a finding.
+          fail() { jq -nc --arg e "$1" '{read: false, error: $e}' > github.json; exit 0; }
+          repo="$GITHUB_REPOSITORY"
+          issues=$(gh api "repos/$repo/issues?state=open&labels=$LABEL&per_page=100" 2>err.txt) ||
+            fail "issues could not be read: $(head -c 200 err.txt)"
+          prs=$(gh api "repos/$repo/pulls?state=open&per_page=100" 2>err.txt) ||
+            fail "pull requests could not be read: $(head -c 200 err.txt)"
+          waiting=$(jq -n --argjson i "$issues" --argjson p "$prs" --arg label "$LABEL" '
+            [$i[] | select(.pull_request | not)
+              | {kind: "issue", number, title, url: .html_url, since: .created_at, why: "labelled \($label)"}]
+            + [$p[] | select(.draft | not)
+              | {kind: "pull request", number, title, url: .html_url, since: .created_at,
+                 why: "open, by \(.user.login)"}]')
+          runs='[]'
+          for file in $WATCHED; do
+            # gh exits non-zero on any error; only a 404 means "this repo has no such workflow".
+            if ! gh api "repos/$repo/actions/workflows/$file" >/dev/null 2>err.txt; then
+              grep -q 'HTTP 404' err.txt && continue
+              fail "workflow $file could not be read: $(head -c 200 err.txt)"
+            fi
+            list=$(gh api "repos/$repo/actions/workflows/$file/runs?status=completed&per_page=40" 2>err.txt) ||
+              fail "runs of $file could not be read: $(head -c 200 err.txt)"
+            # Skipped and cancelled runs say nothing about whether the workflow works.
+            runs=$(jq -n --argjson r "$runs" --argjson l "$list" --arg f "$file" '
+              ([$l.workflow_runs[] | select(.conclusion != "skipped" and .conclusion != "cancelled")]) as $real
+              | $r + [{file: $f, workflow: ($real[0].name // $f),
+                       conclusion: ($real[0].conclusion // null), at: ($real[0].updated_at // null),
+                       url: ($real[0].html_url // null), event: ($real[0].event // null),
+                       last_success_at: ([$real[] | select(.conclusion == "success")][0].updated_at // null)}]')
+          done
+          jq -n --argjson w "$waiting" --argjson r "$runs" '{read: true, waiting: $w, runs: $r}' > github.json
+          jq . github.json
+
       - name: Write the report
         if: always()
         env:
@@ -397,6 +454,7 @@ jobs:
           [ -s image-fixes.json ] || echo '[]' > image-fixes.json
           [ -s image-findings.json ] || echo '[]' > image-findings.json
           [ -s shipped.json ] || echo '[]' > shipped.json
+          [ -s github.json ] || jq -nc '{read: false, error: "the GitHub step did not run"}' > github.json
           # A scan that started but never recorded (cancelled, timed out) is a failure.
           grep -q '"name":"image-fixes"' checks.jsonl ||
             jq -nc '{name: "image-fixes", status: "fail", detail: "the running image scan did not finish"}' >> checks.jsonl
@@ -410,9 +468,10 @@ jobs:
             --slurpfile fixes image-fixes.json \
             --slurpfile shipped shipped.json \
             --slurpfile findings image-findings.json \
+            --slurpfile github github.json \
             '{app: $app, generated_at: $at, commit: $commit, run: $run,
               checks: $checks[0], advisories: $advisories[0], held: [], shipped: $shipped[0],
-              image_fixes: $fixes[0], image_findings: $findings[0]}' > report.json
+              image_fixes: $fixes[0], image_findings: $findings[0], github: $github[0]}' > report.json
           jq . report.json
 
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
