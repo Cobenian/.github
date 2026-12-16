@@ -25,6 +25,7 @@ The canonical, org-wide normative docs (RFC 2119). Every product cites these.
     aws-ecs-deploy.yml     # REUSABLE AWS ECS deploy: build, scan gate, roll, verify + watch (@v2)
     aws-guard.yml          # REUSABLE guard check: runs the caller's main bin/guard on a PR (@v2)
     aws-automerge.yml      # REUSABLE automerge of bot PRs once CI + guard pass (@v2)
+    aws-advisory-fix.yml   # REUSABLE: opens a PR when a flagged library has a fixed version (@v2)
     aws-toolchain-check.yml # REUSABLE weekly Elixir/OTP/Debian image check (@v2)
     mutation.yml           # REUSABLE weekly mutation sample (workflow_call)
     test-improvement.yml   # REUSABLE weekly unit test improvement (workflow_call)
