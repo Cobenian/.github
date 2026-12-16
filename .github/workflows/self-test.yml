@@ -44,6 +44,9 @@ jobs:
       - name: a mutation or test improvement job that is not configured fails and says so
         run: python3 tests/test-improvement-workflow-test.py
 
+      - name: the advisory fix proposes only a real fix, and only mix.lock
+        run: python3 tests/advisory-fix-test.py
+
       # Every workflow must at least parse. A syntax error here is fourteen repositories'
       # CI failing at once.
       - name: every workflow parses

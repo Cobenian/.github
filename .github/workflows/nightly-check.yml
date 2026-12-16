@@ -65,7 +65,7 @@ on:
       watched-workflows:
         description: Workflow files whose latest result goes in the report; ones the repo lacks are skipped
         type: string
-        default: refresh.yml deploy.yml engineer.yml
+        default: refresh.yml deploy.yml engineer.yml advisory-fix.yml
       waiting-label:
         description: Issues with this label are waiting on Bryan
         type: string
@@ -135,7 +135,10 @@ jobs:
               record "hex.audit" pass
             else
               echo "$out" | tail -20
-              record "hex.audit" fail "retired packages, or it could not check"
+              # Name what was flagged: "postgrex 0.23.0: EEF-CVE-2026-151446 (HIGH)".
+              flagged=$(sed $'s/\x1b\\[[0-9;]*m//g' <<< "$out" |
+                sed -nE 's/^ +([a-z][a-z0-9_]* [0-9][^ ]*) - (.*)/\1: \2/p' | paste -sd';' - | sed 's/;/; /g' | cut -c1-600)
+              record "hex.audit" fail "${flagged:-it could not check}"
             fi
 
             if mix help deps.audit > /dev/null 2>&1; then
