@@ -1,0 +1,25 @@
+# → .github/workflows/engineer.yml in an AWS app. The engineer: works failed CI, deploys and
+# refreshes, and issues labelled engineer or incident. What it needs is in the reusable workflow's
+# header (Cobenian/.github aws-engineer.yml). Off until the variable ENGINEER_ENABLED is "true".
+name: Engineer
+
+on:
+  workflow_run:
+    workflows: ["CI", "Deploy", "Refresh"]
+    types: [completed]
+  # "opened" covers issues filed with the label; "labeled" covers adding it later.
+  issues:
+    types: [opened, labeled]
+  schedule:
+    - cron: "50 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engineer:
+    uses: Cobenian/.github/.github/workflows/aws-engineer.yml@v2
+    with:
+      app-url: https://CHANGE-ME.cobenian.com
+    secrets: inherit

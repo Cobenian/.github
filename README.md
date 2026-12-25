@@ -26,6 +26,7 @@ The canonical, org-wide normative docs (RFC 2119). Every product cites these.
     aws-guard.yml          # REUSABLE guard check: runs the caller's main bin/guard on a PR (@v2)
     aws-automerge.yml      # REUSABLE automerge of bot PRs once CI + guard pass (@v2)
     aws-advisory-fix.yml   # REUSABLE: opens a PR when a flagged library has a fixed version (@v2)
+    aws-engineer.yml       # REUSABLE engineer: Claude works failures and labelled issues (@v2)
     aws-toolchain-check.yml # REUSABLE weekly Elixir/OTP/Debian image check (@v2)
     mutation.yml           # REUSABLE weekly mutation sample (workflow_call)
     test-improvement.yml   # REUSABLE weekly unit test improvement (workflow_call)
@@ -76,7 +77,8 @@ What the `@v2` workflows check, and their inputs (each input is also described i
     (`app.slug == "github-actions"`), so a same-named check posted by anything else doesn't count.
   - Blocks the image when ECR's scan finds anything at or above `max-severity`: `CRITICAL`,
     `HIGH` (high or critical, the default) or `MEDIUM`. ECR basic scanning sees OS packages only;
-    Hex packages are covered by CI's `hex.audit` / `deps.audit`.
+    Hex packages are covered by CI's `hex.audit` / `deps.audit`. A refusal names each CVE and
+    package, in the log and in the incident issue.
   - Builds the new revision from the task definition **CloudFormation manages** in `stack-name`
     (exactly one `AWS::ECS::TaskDefinition`), never from the service's live one, changing only
     the image; registers it with the original's tags plus `app=<app>`; and refuses to roll if the

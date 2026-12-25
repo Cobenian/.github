@@ -1,0 +1,119 @@
+#!/bin/sh
+# Chooses the engineer's task from the event that started it (see aws-engineer.yml), checks the
+# limits, and writes the details to /tmp/task.md. It runs in the `choose` job, where the model
+# never runs: the jobs after it check out what it names, so it only reads git here.
+# Outputs (to $GITHUB_OUTPUT): go, branch, base, title, issue.
+set -eu
+out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+stop() { echo "$1"; out go false; exit 0; }
+R=$GITHUB_REPOSITORY
+MAX_TRIES=${MAX_TRIES:-3} MAX_RUNS_A_MONTH=${MAX_RUNS_A_MONTH:-40}
+
+# Git's access to GitHub, for this script's own fetch only: the checkout stores no token.
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+
+# Hand something to Bryan: label, assign, and say why with a link and a recommendation.
+handoff() { # <pr|issue> <number> <why>
+  gh label create needs-bryan -R "$R" --color FBCA04 --force >/dev/null
+  gh "$1" edit "$2" -R "$R" --add-label needs-bryan --add-assignee brweber2
+  gh "$1" comment "$2" -R "$R" --body "The engineer is handing this to you: $3
+
+Run: $GITHUB_SERVER_URL/$R/actions/runs/$GITHUB_RUN_ID
+Recommendation: read the last failure in the run above; either fix it yourself or comment with direction and remove the needs-bryan label to let the engineer try again."
+}
+
+# Each change the engineer makes is one commit by the bot, on a branch or squashed into main.
+git fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+runs=$(git log --remotes --author="$BOT" --since="$(date -u +%Y-%m-01)" --oneline | wc -l | tr -d ' ')
+[ "$runs" -lt "$MAX_RUNS_A_MONTH" ] || stop "The engineer has made $MAX_RUNS_A_MONTH changes this month, its limit."
+
+on_branch() { # the branch to work on, and the commit that work starts from: its tip, or main's
+  base=$(git rev-parse -q --verify "refs/remotes/origin/$1" || git rev-parse refs/remotes/origin/main)
+  out branch "$1"
+  out base "$base"
+}
+
+failed_log() { gh run view "$1" -R "$R" --log-failed 2>/dev/null | cut -c1-400 | tail -300; }
+
+case "$EVENT" in
+  workflow_run)
+    if [ "$RUN_NAME" = Deploy ] && curl -fsS "$APP_URL/version" | grep -q "${RUN_SHA:-no-sha}"; then
+      # The version that deploy was for is the one serving: whatever the run reported, there
+      # is no broken code to fix (a collision with a stack update looked like this, #44).
+      stop "The failed deploy's version is live and answering; nothing to fix in the code."
+    fi
+    if [ "$RUN_NAME" = Deploy ] || [ "$RUN_NAME" = Refresh ]; then
+      gh pr list -R "$R" --state open --search "head:engineer/incident" --json number --jq length | grep -qx 0 \
+        || stop "An incident fix is already open."
+      on_branch "engineer/incident-$RUN_ID"
+      title="Fix the failed deploy"
+      # The failed run filed an issue about itself. Work on that one, so a hand-off lands there
+      # and a fix closes it, and nobody gets a second issue about the same failure.
+      incident=$(gh issue list -R "$R" --state open --label incident --json number,body \
+        --jq "[.[] | select(.body | test(\"/actions/runs/$RUN_ID([^0-9]|\$)\")) | .number][0] // empty" || true)
+      [ -z "$incident" ] || out issue "$incident"
+      printf '# A deploy failed\n\nRun: %s\n\n```\n%s\n```\n' "$RUN_URL" "$(failed_log "$RUN_ID")" > /tmp/task.md
+    elif [ "$RUN_BRANCH" = main ]; then
+      gh pr list -R "$R" --state open --search "head:engineer/main" --json number --jq length | grep -qx 0 \
+        || stop "A fix for main is already open; its own CI drives it."
+      # One hand-off for a red main at a time: while Bryan has it, another run would only open
+      # a copy (four copies of the same issue, 2026-11-12). The back channel closes it once
+      # main is green.
+      gh issue list -R "$R" --state open --label needs-bryan --search 'in:title "Fix main: CI is failing"' \
+          --json title --jq '[.[] | select(.title == "The engineer needs you: Fix main: CI is failing")] | length' \
+        | grep -qx 0 || stop "Main's failure is already with Bryan."
+      on_branch "engineer/main-$RUN_ID"
+      title="Fix main: CI is failing"
+      printf '# CI is failing on main\n\nRun: %s\n\n```\n%s\n```\n' "$RUN_URL" "$(failed_log "$RUN_ID")" > /tmp/task.md
+    else
+      pr=$(gh pr list -R "$R" --head "$RUN_BRANCH" --state open --json number --jq '.[0].number // empty')
+      [ -n "$pr" ] || stop "No open pull request for $RUN_BRANCH."
+      gh pr view "$pr" -R "$R" --json labels --jq '.labels[].name' | grep -qx needs-bryan && stop "PR #$pr is waiting for Bryan."
+      on_branch "$RUN_BRANCH"
+      tries=$(git log --oneline "origin/main..$base" --author="$BOT" | wc -l | tr -d ' ')
+      if [ "$tries" -ge "$MAX_TRIES" ]; then
+        handoff pr "$pr" "CI still fails after $tries tries."; stop "Handed PR #$pr to Bryan."
+      fi
+      title=$(gh pr view "$pr" -R "$R" --json title --jq .title)
+      printf '# CI is failing on pull request #%s: %s\n\nRun: %s\n\n```\n%s\n```\n' "$pr" "$title" "$RUN_URL" "$(failed_log "$RUN_ID")" > /tmp/task.md
+    fi
+    ;;
+  issues|schedule|workflow_dispatch)
+    if [ "$EVENT" != issues ]; then
+      # The oldest open engineer/incident issue that nobody is working and isn't waiting for Bryan.
+      ISSUE=""
+      # Only issues Bryan (or the loop's own workflows) filed: anyone else's text never
+      # becomes the engineer's instructions.
+      for n in $(gh issue list -R "$R" --state open --search 'label:engineer,incident -label:needs-bryan sort:created-asc' --json number,author \
+          --jq '.[] | select(.author.login == "brweber2" or .author.login == "app/github-actions" or .author.login == "github-actions") | .number'); do
+        gh pr list -R "$R" --state open --head "engineer/issue-$n" --json number --jq length | grep -qx 0 && { ISSUE=$n; break; }
+      done
+      [ -n "$ISSUE" ] || stop "Nothing waiting."
+    fi
+    gh issue view "$ISSUE" -R "$R" --json labels --jq '.labels[].name' | grep -qx needs-bryan && stop "Issue #$ISSUE is waiting for Bryan."
+    gh pr list -R "$R" --state open --head "engineer/issue-$ISSUE" --json number --jq length | grep -qx 0 \
+      || stop "Issue #$ISSUE already has a pull request; its CI drives it."
+    [ "$(gh issue view "$ISSUE" -R "$R" --json state --jq .state)" = OPEN ] || stop "Issue #$ISSUE is closed."
+    tries=$(gh issue view "$ISSUE" -R "$R" --json comments --jq '[.comments[] | select(.body | startswith("Engineer attempt"))] | length')
+    if [ "$tries" -ge "$MAX_TRIES" ]; then
+      handoff issue "$ISSUE" "$tries attempts didn't finish it."; stop "Handed issue #$ISSUE to Bryan."
+    fi
+    on_branch "engineer/issue-$ISSUE"
+    gh issue view "$ISSUE" -R "$R" --json number,title,body,labels,comments \
+      --jq '"# Issue #\(.number) \(.title)\n\nLabels: \([.labels[].name] | join(", "))\n\n\(.body)\n\n## Comments\n" + ([.comments[] | "- \(.author.login): \(.body)"] | join("\n"))' > /tmp/task.md
+    # An issue filed about a failed run only links to it. Include the log, or the engineer has
+    # no evidence and has to hand off (2026-11-09, #174).
+    linked=$(gh issue view "$ISSUE" -R "$R" --json body --jq .body | grep -oE "/$R/actions/runs/[0-9]+" | head -1 | sed 's#.*/##' || true)
+    if [ -n "$linked" ]; then
+      printf '\n## The log of the failed run it links to\n\n```\n%s\n```\n' "$(failed_log "$linked")" >> /tmp/task.md
+    fi
+    title=$(gh issue view "$ISSUE" -R "$R" --json title --jq .title)
+    out issue "$ISSUE"
+    ;;
+  *) stop "Nothing to do for $EVENT." ;;
+esac
+
+out go true
+out title "$title"

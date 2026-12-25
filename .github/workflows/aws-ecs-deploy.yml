@@ -203,7 +203,22 @@ jobs:
             --no-paginate --query 'imageScanFindings.findingSeverityCounts' --output json | tee counts.json
           # `null` (no findings at all) counts as zero.
           found=$(jq --argjson b "$blocking" '[(. // {}) | to_entries[] | select(.key as $k | $b | index($k)) | .value] | add // 0' counts.json)
-          [ "$found" = 0 ] || { echo "::error::The image has $found vulnerabilities at $MAX_SEVERITY or above."; exit 1; }
+          [ "$found" = 0 ] && exit 0
+          # Name them, here and in the incident: a count alone left nobody, the engineer included,
+          # able to say which package to fix (every deploy failed 2026-12-17 to 25). The JSON
+          # answer joins all pages, so one past the first 100 findings is still named.
+          aws ecr describe-image-scan-findings --repository-name "$APP" --image-id imageTag="$TAG" \
+            --query 'imageScanFindings.findings' --output json > findings.json || echo '[]' > findings.json
+          jq -r --argjson b "$blocking" '
+            def attr($k): ([.attributes[]? | select(.key == $k) | .value][0] // "?");
+            [(. // [])[] | select(.severity as $s | $b | index($s))]
+            | sort_by(attr("package_name"), .name) | .[:40][]
+            | "\(.severity) \(.name) in package \(attr("package_name")) \(attr("package_version")) \(.uri // "")"' \
+            findings.json > blocking.txt || true
+          [ -s blocking.txt ] || echo "(The scan's findings could not be read.)" > blocking.txt
+          echo "What blocked it:"; cat blocking.txt
+          echo "::error::The image has $found vulnerabilities at $MAX_SEVERITY or above."
+          exit 1
 
       # Copy the task definition CloudFormation manages (never the service's live one) with only
       # the new image, register it with its tags plus app=<app>, point the service at it, and
@@ -377,6 +392,13 @@ jobs:
           body="The deploy of $sha failed: $run
 
           ECS keeps the last good version serving when a new one won't start or trips an alarm, so the site should still be up; check $APP_URL/version."
+          if [ -s blocking.txt ]; then
+            body="$body
+
+          The image scan refused it. What it found:
+
+          $(sed 's/^/- /' blocking.txt)"
+          fi
           gh label create incident --color B60205 --force >/dev/null
           existing=$(gh issue list --label incident --state open --search "$title in:title" --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then gh issue comment "$existing" --body "$body"; else
