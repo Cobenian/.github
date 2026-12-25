@@ -47,6 +47,9 @@ jobs:
       - name: the advisory fix proposes only a real fix, and only mix.lock
         run: python3 tests/advisory-fix-test.py
 
+      - name: a scan refusal and a toolchain issue say enough, and the engineer stays fenced in
+        run: python3 tests/engineer-test.py
+
       # Every workflow must at least parse. A syntax error here is fourteen repositories'
       # CI failing at once.
       - name: every workflow parses

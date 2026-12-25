@@ -1,0 +1,112 @@
+#!/bin/sh
+# After the engineer's `work` job: turn what it produced into one commit, push, and open (or
+# update) the pull request. CI then runs on it, automerge merges it if bin/guard allows, and
+# deploy ships it. Hands the task to Bryan when the engineer stopped on purpose, changed
+# nothing, or produced something refused here.
+#
+# Everything in $OUTPUT came from a machine the model controlled, so all of it is data. The
+# patch goes into a throwaway index and nothing from it reaches the disk: no checkout means a
+# symlink has nothing to point at and no file can run. This repository has no hooks and reads no
+# user or system settings. Only the checks below stop a change to .github/ or bin/: the rules in
+# the model's prompt are a request.
+set -eu
+
+# Git's access to GitHub, for this script's own fetch and push only: the checkout stores no token.
+GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null
+export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1
+GIT_DIR=$(mktemp -d "$RUNNER_TEMP/ship.XXXXXX")
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_DIR GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM
+GIT_AUTHOR_NAME="${BOT}[bot]" GIT_AUTHOR_EMAIL="${BOT}[bot]@users.noreply.github.com"
+GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+R=$GITHUB_REPOSITORY
+repo="$GITHUB_SERVER_URL/$R"
+run="$GITHUB_SERVER_URL/$R/actions/runs/$GITHUB_RUN_ID"
+
+target() { # where to talk: the open PR for this branch, else the issue
+  pr=$(gh pr list -R "$R" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+  if [ -n "$pr" ]; then echo "pr $pr"; elif [ -n "${ISSUE:-}" ]; then echo "issue $ISSUE"; fi
+}
+handoff() { # <why> <recommendation>
+  # Keep both before `set --` replaces the arguments with where to talk (2026-11-04: the
+  # recommendation was lost there, so every hand-off failed on "4: parameter not set").
+  why=$1 rec=$2
+  body="The engineer is handing this to you: $why
+
+Run: $run
+Recommendation: $rec"
+  set -- $(target)
+  gh label create needs-bryan -R "$R" --color FBCA04 --force >/dev/null
+  if [ $# -lt 2 ]; then
+    # A failed run on main has no pull request or issue to talk on. Open one, so the reason
+    # reaches Bryan (2026-11-09: this stopped the run instead, and the reason was lost).
+    gh issue create -R "$R" --label needs-bryan --assignee brweber2 --title "The engineer needs you: $TITLE" --body "$body"
+    exit 0
+  fi
+  gh "$1" edit "$2" -R "$R" --add-label needs-bryan --add-assignee brweber2
+  gh "$1" comment "$2" -R "$R" --body "$body"
+  exit 0
+}
+
+# Only a plain file: a link could point this script at something on this runner to post.
+plain() { [ -f "$1" ] && [ ! -L "$1" ]; }
+# Untrusted text, as a code block with no backticks to break out of: GitHub then reads no
+# mentions, closing keywords or markup in it.
+quoted() {
+  printf '```text\n'
+  LC_ALL=C tr -d '\000-\010\013-\037\177' | tr '`' "'" | head -c 4000
+  printf '\n```\n'
+}
+
+patch=$OUTPUT/changes.patch
+if plain "$OUTPUT/handoff.md" && [ -s "$OUTPUT/handoff.md" ]; then
+  handoff "it needs something only you may change." "$(quoted < "$OUTPUT/handoff.md")"
+fi
+plain "$patch" || handoff "it left no patch that can be read." "read the run log; nothing was pushed."
+if [ ! -s "$patch" ]; then
+  handoff "it couldn't find a change that fixes this." "read the run log; comment with direction and remove needs-bryan to let it try again."
+fi
+
+git init -q --bare --template=
+git fetch -q "$repo" "$BASE"
+git read-tree "$BASE"
+
+# git apply refuses `..`, a path through a symlink, and anything in .git.
+if ! errors=$(git apply --cached --whitespace=nowarn "$patch" 2>&1); then
+  handoff "its patch was refused, and nothing was pushed." "$(printf '%s\n' "$errors" | quoted)"
+fi
+
+# Read from the result, not the patch: every path it really touches, old names of renames included.
+paths=$(git diff-index --cached --no-renames --name-only -z "$BASE" | tr '\0' '\n')
+if [ -z "$paths" ]; then
+  handoff "it couldn't find a change that fixes this." "read the run log; comment with direction and remove needs-bryan to let it try again."
+fi
+held=$(printf '%s\n' "$paths" | grep -Ei '^(\.github|bin)(/|$)' || true)
+if [ -n "$held" ]; then
+  handoff "it changed the workflows or the scripts, which only you may change, and nothing was pushed." "$(printf '%s\n' "$held" | quoted)"
+fi
+links=$(git diff-index --cached --no-renames "$BASE" | grep -E '^:[0-9]+ (120000|160000) ' || true)
+if [ -n "$links" ]; then
+  handoff "it added a symlink or a submodule, which are refused, and nothing was pushed." "$(printf '%s\n' "$links" | quoted)"
+fi
+
+msg=$TITLE
+[ -n "${ISSUE:-}" ] && msg=$(printf '%s\n\nFixes #%s\n' "$msg" "$ISSUE")
+commit=$(printf '%s\n' "$msg" | git commit-tree "$(git write-tree)" -p "$BASE")
+git push -q "$repo" "$commit:refs/heads/$BRANCH"
+
+if [ -n "${ISSUE:-}" ]; then
+  gh issue comment "$ISSUE" -R "$R" --body "Engineer attempt: pushed to \`$BRANCH\` ($run)."
+fi
+if [ -z "$(gh pr list -R "$R" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')" ]; then
+  summary=$TITLE
+  if plain "$OUTPUT/summary.md" && [ -s "$OUTPUT/summary.md" ]; then
+    summary=$(quoted < "$OUTPUT/summary.md")
+  fi
+  body=$(printf '%s\n\nMade by the engineer: %s\n' "$summary" "$run")
+  [ -n "${ISSUE:-}" ] && body=$(printf '%s\nFixes #%s\n' "$body" "$ISSUE")
+  gh pr create -R "$R" --base main --head "$BRANCH" --title "$TITLE" --body "$body"
+fi
