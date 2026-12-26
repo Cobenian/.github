@@ -17,6 +17,8 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: "/"
-    schedule: { interval: weekly }
+    # The day is named since 2026-12-26: the weekly check silently stopped after 2026-12-04.
+    # Upkeep's nightly check now fails if it goes quiet again (Cobenian/upkeep bin/shared-dependabot).
+    schedule: { interval: weekly, day: monday }
     groups:
       actions: { patterns: ["*"] }
